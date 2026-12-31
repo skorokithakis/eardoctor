@@ -60,7 +60,15 @@ Make sure the selected nodes are present and not muted, run `--check` first if d
 
 ## Measurement and reports
 
-Each one-second cycle plays two distinct short tones simultaneously, one to each selected output. Missing, ambiguous or implausible bursts are rejected and do not affect the median. If the speaker reference is lost, the program discards stale timing and reacquires it from fresh samples without changing the relative delay.
+Each cycle plays two distinct short tones simultaneously, one to each selected output. The test starts with one second between tone pairs. Once three consecutive offsets agree within 30 ms, the interval changes to twice the absolute median of those offsets plus 100 ms, with a minimum of 250 ms. For example, a 100 ms delay gives a 300 ms interval. If synchronization is lost or three consecutive pairs are rejected, adaptive timing returns to one second and recalibrates. Earlier confirmed readings stay in the report.
+
+For comparisons at a fixed pace, specify `--interval` in seconds (0.25 to 10):
+
+```sh
+./latency.py --speaker 42 --headset 57 --mic 63 --interval 1
+```
+
+Choose a fixed interval longer than twice the expected absolute delay. Otherwise, a tone could be paired with the wrong cycle. The detector searches up to 400 ms on either side of the speaker tone. Missing, ambiguous or implausible bursts are rejected.
 
 The measurement stops automatically after 30 confirmed valid measurements and prints a `Final report:`. Pressing Ctrl+C during startup, measurement or teardown stops the run, cleans up created links and processes, and prints a `Partial report:` when interrupted.
 
@@ -69,6 +77,7 @@ Reports include:
 - selected speaker output, headset output, measurement microphone input and optional open-microphone input, each with its description and exact PipeWire node name; the report also states `Headset microphone: open (...)` with its device when used or `Headset microphone: closed` otherwise, and says devices were not resolved if interrupted before resolution,
 - accepted and rejected counts,
 - elapsed test duration,
+- beep intervals in milliseconds, in the order used, and whether timing was adaptive or fixed,
 - median, minimum and maximum offsets in milliseconds,
 - population standard deviation in milliseconds.
 

@@ -27,8 +27,8 @@ import numpy as np
 
 SAMPLE_RATE = 48_000
 CHANNELS = 2
-CYCLE_SECONDS = 1.0
-CYCLE_FRAMES = int(round(SAMPLE_RATE * CYCLE_SECONDS))
+CALIBRATION_FRAMES = SAMPLE_RATE
+MIN_INTERVAL_SECONDS = 0.25
 TONE_DURATION_SECONDS = 0.06
 SPEAKER_TONE_HZ = 700.0
 HEADSET_TONE_HZ = 1700.0
@@ -46,7 +46,6 @@ LINK_WAIT_SECONDS = 3.0
 POLL_SECONDS = 0.02
 MAX_CAPTURE_STALL_SECONDS = 0.5
 PHASE_TOLERANCE_SECONDS = 0.05
-ACQUISITION_SECONDS = 3.0
 MAX_PLAUSIBLE_OFFSET_SECONDS = 0.4
 OFFSET_CONSISTENCY_MILLISECONDS = 30.0
 TARGET_MEASUREMENT_COUNT = 30
@@ -390,8 +389,8 @@ def capture_link_error(graph: Graph, stream_id: int, *, role: str, require_activ
     return None
 
 
-def tone_chunk(start_frame: int, frames: int) -> np.ndarray:
-    phases = np.mod((start_frame + np.arange(frames, dtype=np.float64)) / SAMPLE_RATE, CYCLE_SECONDS)
+def tone_chunk(start_frame: int, frames: int, interval: int) -> np.ndarray:
+    phases = (start_frame + np.arange(frames)) % interval / SAMPLE_RATE
     active = phases < TONE_DURATION_SECONDS
     chunk = np.zeros((frames, CHANNELS), dtype=np.float32)
     if np.any(active):
@@ -402,13 +401,33 @@ def tone_chunk(start_frame: int, frames: int) -> np.ndarray:
     return chunk
 
 
+class PlaybackClock:
+    def __init__(self, interval: int) -> None:
+        self.interval = interval
+        self._active_interval = interval
+        self.intervals: list[int] = []
+        self._phase = 0
+
+    def render(self, frames: int) -> np.ndarray:
+        # Finish the old period before applying a change, even across a pipe block boundary.
+        if not self.intervals:
+            self.intervals.append(self._active_interval)
+        chunk = tone_chunk(self._phase, frames, self._active_interval)
+        self._phase += frames
+        if self._phase >= self._active_interval:
+            self._phase %= self._active_interval
+            self._active_interval = self.interval
+            if self._active_interval != self.intervals[-1]:
+                self.intervals.append(self._active_interval)
+        return chunk
+
+
 def playback_loop(process: subprocess.Popen[bytes], errors: list[str],
-                  stop: threading.Event, arm: threading.Event) -> None:
+                  stop: threading.Event, arm: threading.Event, clock: PlaybackClock) -> None:
     stdin = process.stdin
     if stdin is None:
         add_error(errors, "Playback producer has no stdin")
         return
-    frame = 0
     silence = b"\x00" * (BLOCK_FRAMES * CHANNELS * 4)
     try:
         while not stop.is_set():
@@ -416,10 +435,9 @@ def playback_loop(process: subprocess.Popen[bytes], errors: list[str],
                 stdin.write(silence)
                 stdin.flush()
                 continue
-            chunk = tone_chunk(frame, BLOCK_FRAMES)
+            chunk = clock.render(BLOCK_FRAMES)
             stdin.write(chunk.astype(np.dtype("<f4"), copy=False).tobytes(order="C"))
             stdin.flush()
-            frame += BLOCK_FRAMES
     except (BrokenPipeError, OSError) as exc:
         if not stop.is_set():
             add_error(errors, f"Playback stream failed: {exc}")
@@ -488,7 +506,12 @@ def relative_offsets_milliseconds(positions: list[int], reference: int) -> str:
 
 
 class CycleProcessor:
-    def __init__(self) -> None:
+    def __init__(self, fixed_interval: float | None = None) -> None:
+        self.adaptive = fixed_interval is None
+        self.clock = PlaybackClock(round((fixed_interval or 1.0) * SAMPLE_RATE))
+        self._calibration: list[float] = []
+        self._calibrated_offset: float | None = None
+        self._missed_pairs = 0
         self._samples = np.empty(0, dtype=np.float32)
         self._base = 0
         self._origin: int | None = None
@@ -501,8 +524,41 @@ class CycleProcessor:
         self._missed_speaker_count = 0
         self._recovering_reference = False
         self._phase_tolerance = int(round(PHASE_TOLERANCE_SECONDS * SAMPLE_RATE))
-        self._max_offset = int(round(MAX_PLAUSIBLE_OFFSET_SECONDS * SAMPLE_RATE))
-        self._acquisition_frames = int(round(ACQUISITION_SECONDS * SAMPLE_RATE))
+
+    @property
+    def _max_offset(self) -> int:
+        return min(round(MAX_PLAUSIBLE_OFFSET_SECONDS * SAMPLE_RATE), self.clock.interval // 2 - 1)
+
+    def _restart(self, interval: int) -> None:
+        # Queued capture still belongs to the old schedule. Acquire a fresh acoustic
+        # reference instead of guessing the playback buffer's delay.
+        if interval != self.clock.interval:
+            self.clock.interval = interval
+            print(f"Beep interval: {interval * 1000 / SAMPLE_RATE:.1f} ms", flush=True)
+        self._base += self._samples.size
+        self._samples = np.empty(0, dtype=np.float32)
+        self._expected_speaker = None
+        self._recovering_reference = True
+        self._missed_speaker_count = self._missed_pairs = 0
+        self._discard_pending()
+        self._reference_offset = None
+        self._calibration.clear()
+
+    def _calibrate(self, offset: float | None) -> bool:
+        if not self.adaptive or self._calibrated_offset is not None:
+            return False
+        if offset is None:
+            self._calibration.clear()
+            return False
+        self._calibration.append(offset)
+        while max(self._calibration) - min(self._calibration) > OFFSET_CONSISTENCY_MILLISECONDS:
+            self._calibration.pop(0)
+        if len(self._calibration) < 3:
+            return False
+        self._calibrated_offset = statistics.median(self._calibration)
+        seconds = max(MIN_INTERVAL_SECONDS, 2 * abs(self._calibrated_offset) / 1000 + 0.1)
+        self._restart(round(seconds * SAMPLE_RATE))
+        return True
 
     @property
     def complete(self) -> bool:
@@ -530,21 +586,26 @@ class CycleProcessor:
             position for position in positions
             if sum(
                 1 for other in positions
-                if abs((other - position) - CYCLE_FRAMES) <= self._phase_tolerance
+                if abs((other - position) - self.clock.interval) <= self._phase_tolerance
             ) == 1
         ]
         if not recurring:
             return None
         reference = recurring[0]
         for position in recurring[1:]:
-            difference = abs(position - reference) % CYCLE_FRAMES
-            if min(difference, CYCLE_FRAMES - difference) > self._phase_tolerance:
+            difference = abs(position - reference) % self.clock.interval
+            if min(difference, self.clock.interval - difference) > self._phase_tolerance:
                 return None
         return reference
 
     def _acquire_reference(self, validator: Callable[[], str | None] | None = None) -> bool:
         while True:
-            observation_end = self._base + self._acquisition_frames
+            # The writer may already have queued another calibration beep.
+            # Allow the last slow period to finish before looking for repetitions.
+            acquisition_frames = 3 * self.clock.interval
+            if self._calibrated_offset is not None:
+                acquisition_frames += CALIBRATION_FRAMES
+            observation_end = self._base + acquisition_frames
             end = self._base + self._samples.size
             if end < observation_end:
                 return False
@@ -552,7 +613,7 @@ class CycleProcessor:
                 validation_error = validator()
                 if validation_error is not None:
                     raise RuntimeError(validation_error)
-            slice_samples = self._samples[: self._acquisition_frames]
+            slice_samples = self._samples[:acquisition_frames]
             peaks = find_tone_peaks(
                 slice_samples, frequency=SPEAKER_TONE_HZ, tone_duration=TONE_DURATION_SECONDS
             )
@@ -564,9 +625,13 @@ class CycleProcessor:
                 return True
             if not self._recovering_reference:
                 raise RuntimeError("Timed out acquiring recurring speaker reference")
-            drop = min(self._acquisition_frames, self._samples.size)
+            drop = acquisition_frames
             self._samples = self._samples[drop:]
             self._base += drop
+            if self._calibrated_offset is not None:
+                self._calibrated_offset = None
+                self._restart(CALIBRATION_FRAMES)
+                return False
 
     def _discard_pending(self) -> None:
         if self._pending_offset is not None:
@@ -679,6 +744,9 @@ class CycleProcessor:
                 pending = False
                 accepted_values: list[float] = []
                 confirmed_prior_reading = False
+                if (self._calibrated_offset is not None and measurement.delta_milliseconds is not None
+                        and abs(measurement.delta_milliseconds - self._calibrated_offset) > OFFSET_CONSISTENCY_MILLISECONDS):
+                    rejection = rejection or "offset outside calibrated range"
                 if rejection is None and measurement.delta_milliseconds is not None:
                     pending, accepted_values = self._confirm_offset(measurement.delta_milliseconds)
                 elif rejection is None:
@@ -701,9 +769,16 @@ class CycleProcessor:
                 self._cycle_index += 1
                 if self.complete:
                     return outcomes
+                if self._calibrate(measurement.delta_milliseconds if rejection is None else None):
+                    return outcomes
+                self._missed_pairs = self._missed_pairs + 1 if rejection else 0
+                if self._calibrated_offset is not None and self._missed_pairs >= 3:
+                    self._calibrated_offset = None
+                    self._restart(CALIBRATION_FRAMES)
+                    return outcomes
                 if confirmed_speaker is not None:
                     self._missed_speaker_count = 0
-                    self._expected_speaker = confirmed_speaker + CYCLE_FRAMES
+                    self._expected_speaker = confirmed_speaker + self.clock.interval
                 else:
                     self._missed_speaker_count += 1
                     if self._missed_speaker_count >= 3:
@@ -715,7 +790,7 @@ class CycleProcessor:
                             self._samples = self._samples[drop:]
                             self._base += drop
                         break
-                    self._expected_speaker = expected + CYCLE_FRAMES
+                    self._expected_speaker = expected + self.clock.interval
                 next_start = self._expected_speaker - self._max_offset
                 drop = min(max(0, next_start - self._base), self._samples.size)
                 if drop:
@@ -890,6 +965,8 @@ def print_report(
     elapsed_seconds: float,
     complete: bool,
     selection: Selection | None = None,
+    intervals: tuple[int, ...] = (),
+    adaptive: bool = True,
 ) -> None:
     summary = summarize_measurements(values)
     lines = ["Final report:" if complete else "Partial report:"]
@@ -910,6 +987,9 @@ def print_report(
             )
         else:
             lines.append("  Headset microphone: closed")
+    timing = "adaptive" if adaptive else "fixed"
+    spacing = " → ".join(f"{frames * 1000 / SAMPLE_RATE:.1f}" for frames in intervals)
+    lines.append(f"  beep intervals ({timing}): {spacing + ' ms' if spacing else 'not started'}")
     lines.append(f"  accepted: {len(values)}")
     lines.append(f"  rejected: {rejected_count}")
     lines.append(f"  elapsed: {elapsed_seconds:.1f} s")
@@ -1104,7 +1184,7 @@ def check_devices(graph: Graph, selection: Selection) -> None:
         print(f"  discard capture <- {selection.open_mic.name}: {', '.join(p.name for p in open_mic_ports)}")
 
 
-def run_measurement(selection: Selection) -> None:
+def run_measurement(selection: Selection, fixed_interval: float | None = None) -> None:
     started = time.monotonic()
     pid = os.getpid()
     producer_name = f"latency-tone-producer-{pid}"
@@ -1116,7 +1196,7 @@ def run_measurement(selection: Selection) -> None:
     processes: list[subprocess.Popen[bytes]] = []
     threads: list[threading.Thread] = []
     created_links: list[PlannedLink] = []
-    processor = CycleProcessor()
+    processor = CycleProcessor(fixed_interval)
     interrupted = False
     measurement_error: Exception | None = None
     previous_sigint: Any = None
@@ -1235,7 +1315,7 @@ def run_measurement(selection: Selection) -> None:
             processes.append(producer_process)
             check_interrupted()
             writer_thread = threading.Thread(
-                target=playback_loop, args=(producer_process, errors, stop, arm),
+                target=playback_loop, args=(producer_process, errors, stop, arm, processor.clock),
                 name="latency-playback", daemon=True,
             )
             writer_thread.start()
@@ -1404,6 +1484,8 @@ def run_measurement(selection: Selection) -> None:
             elapsed_seconds=elapsed_seconds,
             complete=processor.complete and not interrupted and measurement_error is None,
             selection=selection,
+            intervals=tuple(processor.clock.intervals),
+            adaptive=processor.adaptive,
         )
         if measurement_error is not None:
             print(f"error: {measurement_error}", file=sys.stderr, flush=True)
@@ -1435,7 +1517,11 @@ def main() -> None:
         "--check", action="store_true",
         help="Resolve selected devices and planned routes without opening streams",
     )
+    parser.add_argument("--interval", type=float, metavar="SECONDS",
+                        help="Fixed seconds between beeps (0.25 to 10); default: adaptive")
     args = parser.parse_args()
+    if args.interval is not None and not MIN_INTERVAL_SECONDS <= args.interval <= 10:
+        parser.error("--interval must be between 0.25 and 10 seconds")
     if args.list:
         print_audio_nodes(load_graph().nodes)
         return
@@ -1466,9 +1552,10 @@ def main() -> None:
             rejected_count=0,
             elapsed_seconds=time.monotonic() - started,
             complete=False,
+            adaptive=args.interval is None,
         )
         return
-    run_measurement(selection)
+    run_measurement(selection, args.interval)
 
 
 if __name__ == "__main__":
