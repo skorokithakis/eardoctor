@@ -70,7 +70,7 @@ For comparisons at a fixed pace, specify `--interval` in seconds (0.25 to 10):
 
 Choose a fixed interval longer than twice the expected absolute delay. Otherwise, a tone could be paired with the wrong cycle. The detector searches up to 400 ms on either side of the speaker tone. Missing, ambiguous or implausible bursts are rejected.
 
-The measurement stops automatically after 30 confirmed valid measurements and prints a `Final report:`. Pressing Ctrl+C during startup, measurement or teardown stops the run, cleans up created links and processes, and prints a `Partial report:` when interrupted.
+The test stops automatically after 30 confirmed readings and prints a final report. If you press Ctrl+C or the test fails, eardoctor cleans up its links and processes without printing or logging a report.
 
 Reports include:
 
@@ -83,7 +83,7 @@ Reports include:
 - median, minimum and maximum offsets in milliseconds,
 - population standard deviation in milliseconds.
 
-Each final or partial report printed to the terminal is also appended to `/tmp/eardoctor.log`, preceded by a local ISO 8601 timestamp line and separated from earlier entries by a blank line. The logged text matches the terminal report, including device lines and headset-microphone open/closed status. Per-cycle lines are not logged. `--list` and `--check` never write the log, and existing log entries are never truncated.
+Each completed run appends its report to `/tmp/eardoctor.log` with a local ISO 8601 timestamp and a blank line between entries. The logged text matches the terminal report. Per-cycle lines are not logged. `--list` and `--check` never write the log, and existing log entries are never truncated.
 
 The log is created owner-only with mode `0600` and is never opened through a symbolic link. Before writing, the target must be a regular file owned by the current user with a single link; symlinks, FIFOs and other nonregular files, foreign-owned files and hardlinked files are rejected. Log write failures print a warning to standard error without hiding the terminal report or masking a measurement error.
 

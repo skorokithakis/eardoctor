@@ -1001,34 +1001,30 @@ def print_report(
     *,
     rejected_count: int,
     elapsed_seconds: float,
-    complete: bool,
-    selection: Selection | None = None,
+    selection: Selection,
     intervals: tuple[int, ...] = (),
     adaptive: bool = True,
     bluetooth_modes: tuple[BluetoothMode, ...] = (),
 ) -> None:
     summary = summarize_measurements(values)
-    lines = ["Final report:" if complete else "Partial report:"]
-    if selection is None:
-        lines.append("  devices: not resolved")
+    lines = ["Final report:"]
+    for label, node in (
+        ("speaker output", selection.speaker),
+        ("headset output", selection.headset),
+        ("microphone input", selection.mic),
+    ):
+        lines.append(f"  {label}: {node.description} [{node.name}]")
+    if selection.open_mic is not None:
+        lines.append(
+            f"  Headset microphone: open ({selection.open_mic.description} [{selection.open_mic.name}])"
+        )
     else:
-        for label, node in (
-            ("speaker output", selection.speaker),
-            ("headset output", selection.headset),
-            ("microphone input", selection.mic),
-        ):
-            lines.append(f"  {label}: {node.description} [{node.name}]")
-        if selection.open_mic is not None:
-            lines.append(
-                f"  Headset microphone: open ({selection.open_mic.description} [{selection.open_mic.name}])"
-            )
-        else:
-            lines.append("  Headset microphone: closed")
-        if bluetooth_modes:
-            lines.append("  Bluetooth profile: " + " → ".join(mode.profile for mode in bluetooth_modes))
-            lines.append("  Bluetooth codec: " + " → ".join(mode.codec for mode in bluetooth_modes))
-        elif selection.headset.bluetooth is not None:
-            lines.extend(("  Bluetooth profile: unknown", "  Bluetooth codec: unknown"))
+        lines.append("  Headset microphone: closed")
+    if bluetooth_modes:
+        lines.append("  Bluetooth profile: " + " → ".join(mode.profile for mode in bluetooth_modes))
+        lines.append("  Bluetooth codec: " + " → ".join(mode.codec for mode in bluetooth_modes))
+    elif selection.headset.bluetooth is not None:
+        lines.extend(("  Bluetooth profile: unknown", "  Bluetooth codec: unknown"))
     timing = "adaptive" if adaptive else "fixed"
     spacing = " → ".join(f"{frames * 1000 / SAMPLE_RATE:.1f}" for frames in intervals)
     lines.append(f"  beep intervals ({timing}): {spacing + ' ms' if spacing else 'not started'}")
@@ -1523,19 +1519,20 @@ def run_measurement(selection: Selection, fixed_interval: float | None = None) -
                 for stream in (process.stdin, process.stdout):
                     if stream is not None:
                         attempt("close", stream.close)
+        if measurement_error is not None:
+            print(f"error: {measurement_error}", file=sys.stderr, flush=True)
+            raise measurement_error
+        if interrupted or not processor.complete:
+            return
         print_report(
             processor.values,
             rejected_count=processor.rejected_count,
             elapsed_seconds=elapsed_seconds,
-            complete=processor.complete and not interrupted and measurement_error is None,
             selection=selection,
             intervals=tuple(processor.clock.intervals),
             adaptive=processor.adaptive,
             bluetooth_modes=tuple(bluetooth_modes),
         )
-        if measurement_error is not None:
-            print(f"error: {measurement_error}", file=sys.stderr, flush=True)
-            raise measurement_error
     finally:
         if previous_sigint is not None:
             try:
@@ -1577,29 +1574,13 @@ def main() -> None:
     ]
     if missing:
         parser.error(f"the following arguments are required: {', '.join(missing)}")
+    graph = load_graph()
+    selection = resolve_devices(
+        graph.nodes, speaker=args.speaker, headset=args.headset,
+        mic=args.mic, open_mic=args.open_mic,
+    )
     if args.check:
-        graph = load_graph()
-        selection = resolve_devices(
-            graph.nodes, speaker=args.speaker, headset=args.headset,
-            mic=args.mic, open_mic=args.open_mic,
-        )
         check_devices(graph, selection)
-        return
-    started = time.monotonic()
-    try:
-        graph = load_graph()
-        selection = resolve_devices(
-            graph.nodes, speaker=args.speaker, headset=args.headset,
-            mic=args.mic, open_mic=args.open_mic,
-        )
-    except KeyboardInterrupt:
-        print_report(
-            (),
-            rejected_count=0,
-            elapsed_seconds=time.monotonic() - started,
-            complete=False,
-            adaptive=args.interval is None,
-        )
         return
     run_measurement(selection, args.interval)
 
