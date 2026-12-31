@@ -52,10 +52,16 @@ TARGET_MEASUREMENT_COUNT = 30
 REPORT_LOG_PATH = "/tmp/eardoctor.log"
 
 
+class BluetoothMode(NamedTuple):
+    profile: str
+    codec: str
+
+
 class Node(NamedTuple):
     id: int; name: str; description: str; media_class: str
     device_id: int | None; profile_device: int | None
     object_serial: int | None = None
+    bluetooth: BluetoothMode | None = None
 
 
 class Port(NamedTuple):
@@ -133,12 +139,18 @@ def parse_graph(payload: list[dict[str, Any]]) -> Graph:
         if kind == "PipeWire:Interface:Node":
             media_class = str(props.get("media.class", ""))
             if media_class.startswith(("Audio/", "Stream/")):
+                profile = props.get("api.bluez5.profile")
+                codec = props.get("api.bluez5.codec")
+                bluetooth = None
+                if props.get("device.api") == "bluez5" or profile or codec:
+                    bluetooth = BluetoothMode(profile or "unknown", codec or "unknown")
                 nodes.append(Node(
                     int(item["id"]), str(props.get("node.name", "")),
                     str(props.get("node.description", "")), media_class,
                     _int_or_none(props.get("device.id")),
                     _int_or_none(props.get("card.profile.device")),
                     _int_or_none(props.get("object.serial")),
+                    bluetooth,
                 ))
         elif kind == "PipeWire:Interface:Port" and "node.id" in props:
             ports.append(Port(
@@ -958,6 +970,17 @@ def append_report_log(report_text: str) -> None:
         os.close(fd)
 
 
+def observe_bluetooth(graph: Graph, headset: Node, history: list[BluetoothMode]) -> None:
+    # Opening the microphone can renegotiate the codec, and closing it can undo
+    # that switch before the report is printed.
+    current = find_node(graph, headset.name)
+    if current.id != headset.id or current.object_serial != headset.object_serial:
+        return
+    mode = current.bluetooth
+    if mode is not None and (not history or history[-1] != mode):
+        history.append(mode)
+
+
 def print_report(
     values: tuple[float, ...] | list[float],
     *,
@@ -967,6 +990,7 @@ def print_report(
     selection: Selection | None = None,
     intervals: tuple[int, ...] = (),
     adaptive: bool = True,
+    bluetooth_modes: tuple[BluetoothMode, ...] = (),
 ) -> None:
     summary = summarize_measurements(values)
     lines = ["Final report:" if complete else "Partial report:"]
@@ -977,16 +1001,19 @@ def print_report(
             ("speaker output", selection.speaker),
             ("headset output", selection.headset),
             ("microphone input", selection.mic),
-            ("open microphone input", selection.open_mic),
         ):
-            if node is not None:
-                lines.append(f"  {label}: {node.description} [{node.name}]")
+            lines.append(f"  {label}: {node.description} [{node.name}]")
         if selection.open_mic is not None:
             lines.append(
                 f"  Headset microphone: open ({selection.open_mic.description} [{selection.open_mic.name}])"
             )
         else:
             lines.append("  Headset microphone: closed")
+        if bluetooth_modes:
+            lines.append("  Bluetooth profile: " + " → ".join(mode.profile for mode in bluetooth_modes))
+            lines.append("  Bluetooth codec: " + " → ".join(mode.codec for mode in bluetooth_modes))
+        elif selection.headset.bluetooth is not None:
+            lines.extend(("  Bluetooth profile: unknown", "  Bluetooth codec: unknown"))
     timing = "adaptive" if adaptive else "fixed"
     spacing = " → ".join(f"{frames * 1000 / SAMPLE_RATE:.1f}" for frames in intervals)
     lines.append(f"  beep intervals ({timing}): {spacing + ' ms' if spacing else 'not started'}")
@@ -1197,6 +1224,7 @@ def run_measurement(selection: Selection, fixed_interval: float | None = None) -
     threads: list[threading.Thread] = []
     created_links: list[PlannedLink] = []
     processor = CycleProcessor(fixed_interval)
+    bluetooth_modes: list[BluetoothMode] = []
     interrupted = False
     measurement_error: Exception | None = None
     previous_sigint: Any = None
@@ -1340,7 +1368,8 @@ def run_measurement(selection: Selection, fixed_interval: float | None = None) -
 
             wait_for_startup_graph("playback routes", producer_process, playback_route(False))
             check_interrupted()
-            wait_for_startup_graph("active playback routes", producer_process, playback_route(True))
+            active_graph = wait_for_startup_graph("active playback routes", producer_process, playback_route(True))
+            observe_bluetooth(active_graph, selection.headset, bluetooth_modes)
             check_interrupted()
 
             xrun_names = {
@@ -1383,6 +1412,7 @@ def run_measurement(selection: Selection, fixed_interval: float | None = None) -
                 for error in checks:
                     if error is not None:
                         return error
+                observe_bluetooth(graph_now, selection.headset, bluetooth_modes)
                 counts = read_xrun_counts(xrun_names)
                 warning = xrun_monitor_warning(xrun_names, counts)
                 if warning is not None:
@@ -1486,6 +1516,7 @@ def run_measurement(selection: Selection, fixed_interval: float | None = None) -
             selection=selection,
             intervals=tuple(processor.clock.intervals),
             adaptive=processor.adaptive,
+            bluetooth_modes=tuple(bluetooth_modes),
         )
         if measurement_error is not None:
             print(f"error: {measurement_error}", file=sys.stderr, flush=True)

@@ -74,7 +74,9 @@ The measurement stops automatically after 30 confirmed valid measurements and pr
 
 Reports include:
 
-- selected speaker output, headset output, measurement microphone input and optional open-microphone input, each with its description and exact PipeWire node name; the report also states `Headset microphone: open (...)` with its device when used or `Headset microphone: closed` otherwise, and says devices were not resolved if interrupted before resolution,
+- the speaker, headset and measurement microphone descriptions and PipeWire node names,
+- `Headset microphone: open (...)` with the extra input's details when using `--open-mic`, or `Headset microphone: closed` otherwise,
+- for Bluetooth outputs, the profile and codec reported by PipeWire after playback starts. Arrows show changes observed during the run. Missing fields appear as `unknown`. A USB adapter that handles Bluetooth internally may expose only a USB audio output, in which case these lines are omitted,
 - accepted and rejected counts,
 - elapsed test duration,
 - beep intervals in milliseconds, in the order used, and whether timing was adaptive or fixed,
