@@ -1358,6 +1358,15 @@ def run_measurement(selection: Selection) -> None:
                 measurement_error = exc
         finally:
             elapsed_seconds = time.monotonic() - started
+
+            def cleanup_warning(step: str, exc: Exception) -> None:
+                print(f"warning: cleanup failed during {step}: {exc}", file=sys.stderr, flush=True)
+
+            def attempt(step: str, action: Callable[..., Any], *args: Any) -> None:
+                try:
+                    action(*args)
+                except Exception as exc:
+                    cleanup_warning(step, exc)
             stop.set()
             for link in created_links:
                 try:
@@ -1368,23 +1377,27 @@ def run_measurement(selection: Selection) -> None:
                         file=sys.stderr, flush=True,
                     )
             for process in processes:
-                if process.poll() is None:
-                    process.terminate()
+                try:
+                    running = process.poll() is None
+                except Exception as exc:
+                    cleanup_warning("poll", exc)
+                    running = True
+                if running:
+                    attempt("terminate", process.terminate)
             for process in processes:
                 try:
                     process.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                    attempt("kill", process.kill)
+                    attempt("wait after kill", process.wait, 2.0)
+                except Exception as exc:
+                    cleanup_warning("wait", exc)
             for thread in threads:
-                thread.join(timeout=2.0)
+                attempt("join", thread.join, 2.0)
             for process in processes:
                 for stream in (process.stdin, process.stdout):
                     if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
+                        attempt("close", stream.close)
         print_report(
             processor.values,
             rejected_count=processor.rejected_count,
