@@ -6,7 +6,39 @@
 
 import numpy as np
 
-from latency import BLOCK_FRAMES, SAMPLE_RATE, CycleProcessor
+from latency import BLOCK_FRAMES, SAMPLE_RATE, CycleProcessor, tone_chunk
+
+
+def near_zero_transition(delay: int) -> None:
+    processor = CycleProcessor()
+    processor.set_origin_frame(0)
+    tones = tone_chunk(0, SAMPLE_RATE // 16, SAMPLE_RATE)
+
+    def feed(period: int, starts: list[int], extras: list[tuple[int, int]]) -> None:
+        samples = np.zeros(period * 48, dtype=np.float32)
+        for start in starts:
+            samples[start * 48 : start * 48 + len(tones)] += tones[:, 0]
+            position = (start + delay) * 48
+            samples[position : position + len(tones)] += tones[:, 1] / 100
+        for start, channel in extras:
+            level = 1 if channel == 0 else 0.01
+            samples[start * 48 : start * 48 + len(tones)] += level * tones[:, channel]
+        processor.add_capture(samples)
+        processor.process()
+
+    feed(3000, [200, 1200, 2200], [])
+    assert processor.clock.interval == SAMPLE_RATE // 4
+    # A leftover pair of speaker bursts in the transition should not compete
+    # with the stable reference in the following three fast periods.
+    feed(1800, [1100, 1350, 1600], [(200, 0), (450, 0), (1427, 1)])
+    assert processor.clock.interval == SAMPLE_RATE // 4
+    assert len(processor.values) == 6 and processor.rejected_count == 0
+    feed(1000, [], [])
+    assert processor.clock.interval == SAMPLE_RATE
+    # The final fast headset beep is still inside the first slow search window.
+    feed(3000, [350, 1350, 2350], [(100 + delay, 1), (1427, 1)])
+    assert len(processor.values) == 9
+    assert all(abs(offset - delay) < 0.1 for offset in processor.values)
 
 
 def simulate(delay: int, fixed: float | None = None, dropout: bool = False) -> None:
@@ -39,6 +71,8 @@ def simulate(delay: int, fixed: float | None = None, dropout: bool = False) -> N
 
 
 if __name__ == "__main__":
+    near_zero_transition(0)
+    near_zero_transition(-4)
     for offset in (0, 20, 100, -100, 203, -315, 390):
         simulate(offset)
     simulate(100, dropout=True)

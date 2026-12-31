@@ -35,7 +35,6 @@ HEADSET_TONE_HZ = 1700.0
 TONE_AMPLITUDE = 0.25
 BURST_CONTRAST_THRESHOLD = 6.0
 MIN_TONE_AMPLITUDE = 1e-4
-MATCHED_LOCAL_FRACTION = 0.01
 BURST_WIDTH_FRACTION = 0.3
 MIN_BURST_WIDTH_RATIO = 0.4
 MAX_BURST_WIDTH_RATIO = 1.5
@@ -553,7 +552,8 @@ class CycleProcessor:
         self._recovering_reference = True
         self._missed_speaker_count = self._missed_pairs = 0
         self._discard_pending()
-        self._reference_offset = None
+        # A change in spacing invalidates the speaker phase, but the last
+        # confirmed relative delay can still distinguish a stray adjacent beep.
         self._calibration.clear()
 
     def _calibrate(self, offset: float | None) -> bool:
@@ -625,11 +625,12 @@ class CycleProcessor:
                 validation_error = validator()
                 if validation_error is not None:
                     raise RuntimeError(validation_error)
-            slice_samples = self._samples[:acquisition_frames]
+            start = acquisition_frames - 3 * self.clock.interval
+            slice_samples = self._samples[start:acquisition_frames]
             peaks = find_tone_peaks(
                 slice_samples, frequency=SPEAKER_TONE_HZ, tone_duration=TONE_DURATION_SECONDS
             )
-            reference = self._recurring_reference([self._base + pos for pos, _ in peaks])
+            reference = self._recurring_reference([self._base + start + pos for pos, _ in peaks])
             if reference is not None:
                 self._expected_speaker = reference
                 self._missed_speaker_count = 0
@@ -729,6 +730,17 @@ class CycleProcessor:
                 else:
                     speaker_pos = speaker_positions[0]
                     confirmed_speaker = speaker_pos
+                    reference = self._calibrated_offset
+                    if reference is None:
+                        reference = self._reference_offset
+                    if len(headset_positions) > 1 and reference is not None:
+                        consistent = [
+                            position for position in headset_positions
+                            if abs((position - speaker_pos) * 1000 / SAMPLE_RATE - reference)
+                            <= OFFSET_CONSISTENCY_MILLISECONDS
+                        ]
+                        if len(consistent) == 1:
+                            headset_positions = consistent
                     if len(headset_positions) != 1:
                         if len(headset_positions) > 1:
                             offsets = relative_offsets_milliseconds(headset_positions, speaker_pos)
@@ -837,6 +849,9 @@ def find_tone_peaks(
     offsets = np.arange(window_frames, dtype=np.float64) / sample_rate
     hann = 0.5 - 0.5 * np.cos(2.0 * np.pi * offsets / tone_duration)
     kernel = hann * np.exp(-2j * np.pi * frequency * offsets)
+    # A simultaneous tone at the other test frequency can dominate the waveform.
+    # Compare with nearby frequencies to reject broadband clicks independently.
+    neighbors = [kernel * np.exp(-2j * np.pi * shift * offsets) for shift in (-100, 100)]
     amplitude = 2.0 * np.abs(_valid_correlation(signal, kernel)) / float(np.sum(hann))
     background = float(np.median(amplitude))
     min_amplitude = max(MIN_TONE_AMPLITUDE, threshold * background)
@@ -857,8 +872,8 @@ def find_tone_peaks(
         if any(abs(index - existing) < window_frames for existing, _ in accepted):
             continue
         peak_amplitude = float(amplitude[index])
-        region = signal[index : min(signal.size, index + window_frames)]
-        if region.size == 0 or peak_amplitude < MATCHED_LOCAL_FRACTION * float(np.max(np.abs(region))):
+        region = signal[index : index + window_frames]
+        if abs(region @ kernel) < 2 * max(abs(region @ neighbor) for neighbor in neighbors):
             continue
         if peak_amplitude / max(background, 1e-12) < threshold:
             continue
